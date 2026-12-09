@@ -1,19 +1,11 @@
 import os
-import time
 from typing import Annotated, Callable, Literal
 
 from pydantic import BaseModel, Field
 from typing_extensions import TypedDict
 
 from langchain.agents import create_agent
-from langchain.agents.middleware import (
-    AgentMiddleware,
-    ModelRequest,
-    ModelResponse,
-    dynamic_prompt,
-    wrap_model_call,
-    wrap_tool_call,
-)
+from langchain.agents.middleware import AgentMiddleware, dynamic_prompt, wrap_tool_call
 from langchain.tools.tool_node import ToolCallRequest
 from langchain_core.messages import HumanMessage, ToolMessage
 from langchain_core.tools import tool
@@ -23,34 +15,17 @@ from langgraph.prebuilt import ToolRuntime
 from langgraph.types import Command
 
 
-try:
-    from dotenv import load_dotenv
-
-    load_dotenv()  
-except ImportError:
-    pass
-
 API_KEY = os.getenv("API_KEY")
-MODEL_NAME = os.getenv("MODEL_NAME", "deepseek-flash")
-MODEL_BASE_URL = os.getenv("MODEL_BASE_URL", "https://api.deepseek.com")
-
 ds_model = ChatOpenAI(
-    model=MODEL_NAME,
-    api_key=API_KEY or "ollama",  
-    base_url=MODEL_BASE_URL,
+    model=os.getenv("MODEL_NAME", "deepseek-flash"),
+    api_key=API_KEY or "ollama",
+    base_url=os.getenv("MODEL_BASE_URL", "https://api.deepseek.com"),
 )
 
 PENDING = "pending"
 RUNNING = "in_progress"
 DONE = "completed"
-STATUS_ALIAS = {
-    "pending": PENDING,
-    "in_progress": RUNNING,
-    "completed": DONE,
-    "未进行": PENDING,
-    "正在进行": RUNNING,
-    "完成": DONE,
-}
+REMINDER = "<reminder>Update your todos.</reminder>"
 
 
 @tool
@@ -80,7 +55,7 @@ class Todo(BaseModel):
     """一条任务。模型每次提交整份列表，并自己填写状态。"""
 
     content: str = Field(description="任务内容")
-    status: Literal["pending", "in_progress", "completed", "未进行", "正在进行", "完成"] = Field(
+    status: Literal["pending", "in_progress", "completed"] = Field(
         description="pending 未进行，in_progress 正在进行，completed 完成"
     )
 
@@ -93,23 +68,18 @@ def validate_todos(todos: list) -> list[dict]:
         raise ValueError("Max 20 todos allowed")
 
     validated = []
-    in_progress_count = 0
     for index, todo in enumerate(todos):
         if isinstance(todo, Todo):
             todo = todo.model_dump()
-        if not isinstance(todo, dict):
-            raise ValueError(f"todos[{index}] must be an object")
         content = str(todo.get("content", "")).strip()
-        status = STATUS_ALIAS.get(str(todo.get("status", PENDING)).strip(), "")
+        status = str(todo.get("status", PENDING)).strip()
         if not content:
             raise ValueError(f"todos[{index}] requires content")
-        if not status:
-            raise ValueError(f"todos[{index}] has invalid status '{todo.get('status')}'")
-        if status == RUNNING:
-            in_progress_count += 1
+        if status not in (PENDING, RUNNING, DONE):
+            raise ValueError(f"todos[{index}] has invalid status '{status}'")
         validated.append({"content": content, "status": status})
 
-    if in_progress_count > 1:
+    if sum(item["status"] == RUNNING for item in validated) > 1:
         raise ValueError("Only one todo can be in_progress at a time")
     return validated
 
@@ -139,8 +109,7 @@ def todo_write(todos: list[Todo], runtime: ToolRuntime) -> Command:
         validated = validate_todos(todos)
     except ValueError as exc:
         return _reply(f"Error: {exc}", tool_call_id)
-    board = render_todos(validated)
-    return _reply(board, tool_call_id, todos=validated)
+    return _reply(render_todos(validated), tool_call_id, todos=validated)
 
 
 def _final_text(messages: list) -> str:
@@ -166,9 +135,6 @@ def task(prompt: str, runtime: ToolRuntime) -> Command:
         {"messages": [HumanMessage(content=prompt)]},
         config={"recursion_limit": 60},
     )
-    for message in result["messages"]:
-        for call in getattr(message, "tool_calls", None) or []:
-            print(f"  [sub] {call['name']}: {call['args']}")
     print("[Subagent done]")
     return _reply(_final_text(result["messages"]), tool_call_id)
 
@@ -193,174 +159,85 @@ status 只能是 pending（未进行）、in_progress（正在进行）、comple
 - 全部 completed 后，用中文汇总最终答案，不要再调用工具。
 """
 
-REMINDER = "<reminder>Update your todos.</reminder>"
 
-
-# 中间件 1：动态系统提示词
+# 中间件 1：每次调模型前，把最新任务列表拼进系统提示词
 @dynamic_prompt
-def master_prompt(request: ModelRequest) -> str:
-    """每次调模型前重新生成系统提示词，把当前任务列表带进去。"""
+def todo_prompt(request) -> str:
     todos = list(request.state.get("todos") or [])
     return f"{MASTER_PROMPT}\n\n当前任务列表：\n{render_todos(todos)}"
 
 
-# 中间件 2：todo 提醒
+# 中间件 2：连续 3 轮工具调用没有 todo_write，就插一条提醒
 class TodoReminder(AgentMiddleware):
-    """连续 3 轮工具调用都没有 todo_write，就在下次调模型前插一条提醒。
-
-    原来是在 tools() 节点里手工维护 rounds_since_todo 计数器，
-    现在改成中间件：每轮调模型前扫一遍消息，数最后一条 todo_write 之后有几个工具结果。
-    这样 state 里不用再多存一个计数字段。
-    """
-
     def before_model(self, state, runtime) -> dict | None:
-        messages = state.get("messages") or []
-
         rounds = 0
-        for message in reversed(messages):
-            if not isinstance(message, ToolMessage):
-                continue
-            if message.name == "todo_write":
-                break
-            rounds += 1
+        for message in reversed(state.get("messages") or []):
+            if isinstance(message, ToolMessage):
+                if message.name == "todo_write":
+                    break
+                rounds += 1
 
-        if rounds < 3:
+        last = (state.get("messages") or [None])[-1]
+        if rounds < 3 or isinstance(last, HumanMessage):
             return None
-
-        last = messages[-1] if messages else None
-        if isinstance(last, HumanMessage) and REMINDER in str(last.content):
-            return None  
-
-        print(f"[todo 提醒] 连续 {rounds} 轮没有更新任务列表，插入提醒")
         return {"messages": [HumanMessage(content=REMINDER)]}
 
 
-# 中间件 3：模型调用失败重试
-@wrap_model_call
-def retry_model(
-    request: ModelRequest,
-    handler: Callable[[ModelRequest], ModelResponse],
-) -> ModelResponse:
-    """模型调用失败时最多重试 3 次，3 次都失败才把异常抛出去。"""
-    for attempt in range(3):
-        try:
-            return handler(request)
-        except Exception as exc:
-            print(f"[模型重试] 第 {attempt + 1} 次失败：{exc}")
-            if attempt == 2:
-                raise
-
-
-# 中间件 4：工具调用耗时
-@wrap_tool_call
-def log_tool_call(
-    request: ToolCallRequest,
-    handler: Callable[[ToolCallRequest], ToolMessage | Command],
-) -> ToolMessage | Command:
-    """在工具执行前后打点，打印每次工具调用的耗时。"""
-    name = request.tool_call["name"]
-    start = time.time()
-    result = handler(request)
-    print(f"  [工具] {name} 用时 {time.time() - start:.2f}s")
-    return result
-
-
-# 中间件 5：task 执行前的守卫
+# 中间件 3：task 执行前检查任务列表
 @wrap_tool_call
 def task_guard(
     request: ToolCallRequest,
     handler: Callable[[ToolCallRequest], ToolMessage | Command],
 ) -> ToolMessage | Command:
-    """task 执行前检查任务列表：必须恰好有一个 in_progress，否则直接把错误回给模型。"""
-    if request.tool_call["name"] != "task":
-        return handler(request)
-
-    todos = list((request.state or {}).get("todos") or [])
-    running = [item for item in todos if item.get("status") == RUNNING]
-
-    if len(running) == 1:
-        return handler(request)
-
-    if not running:
-        text = "没有 in_progress 的任务。请先用 todo_write 把一项标为 in_progress。"
-    else:
-        text = "in_progress 的任务超过一个，无法执行。"
-    print(f"[task 拦截] {text}")
-    return ToolMessage(content=text, name="task", tool_call_id=request.tool_call["id"])
+    if request.tool_call["name"] == "task":
+        todos = list(request.state.get("todos") or [])
+        if sum(item.get("status") == RUNNING for item in todos) != 1:
+            return ToolMessage(
+                content="先且只把一项任务标为 in_progress，再调用 task。",
+                name="task",
+                tool_call_id=request.tool_call["id"],
+            )
+    return handler(request)
 
 
-# 从智能体：只带查天气、算数两个工具，不给 task / todo_write
+# 从智能体：只给查天气、算数，不给 task / todo_write
 worker_agent = create_agent(
     model=ds_model,
     tools=[get_weather, calculate],
     system_prompt=SUB_SYSTEM,
-    middleware=[retry_model, log_tool_call],
     name="worker",
 )
 
-
-# 主智能体：create_agent 自带 "模型 -> 工具 -> 模型" 循环，中间件按顺序套在外面
+# 主智能体：create_agent 自带“模型 -> 工具 -> 模型”循环，中间件套在外面
 master_agent = create_agent(
     model=ds_model,
     tools=[todo_write, task],
     system_prompt=MASTER_PROMPT,
     state_schema=DuoState,
-    middleware=[
-        master_prompt,      # 1. 系统提示词带任务列表
-        TodoReminder(),     # 2. 3 轮没写 todo 就提醒
-        retry_model,        # 3. 模型失败重试
-        log_tool_call,      # 4. 打印工具调用
-        task_guard,         # 5. task 前检查 in_progress
-    ],
+    middleware=[todo_prompt, TodoReminder(), task_guard],
     name="master",
 )
 
 
-NODE_LABEL = {
-    "model": "master",
-    "tools": "tools",
-    "TodoReminder.before_model": "todo 提醒",
-}
-
-
-def _show(message) -> None:
-    tool_calls = getattr(message, "tool_calls", None)
-    if tool_calls:
-        for call in tool_calls:
-            print(f"  -> {call['name']}({call['args']})")
-        return
-    if getattr(message, "type", "") == "tool":
-        print(f"  <- {message.name}: {message.content}")
-        return
-    print(f"  {message.content}")
+NODE = {"model": "master", "tools": "tools"}
 
 
 def main():
-    # 没配 key 又连 deepseek 时，提前给个清楚的提示，别让模型调用报一堆 401
-    if not API_KEY and "11434" not in MODEL_BASE_URL:
-        raise SystemExit(
-            "没有读到 API_KEY。请先设置环境变量 API_KEY，"
-            "或者用 MODEL_NAME / MODEL_BASE_URL 把模型切到本地 Ollama。"
-        )
-
     question = "北京今天天气怎么样？如果气温是数字，再帮我算气温乘以 2 是多少。"
     for event in master_agent.stream(
-        {
-            "messages": [HumanMessage(content=question)],
-            "todos": [],
-        },
+        {"messages": [HumanMessage(content=question)], "todos": []},
         stream_mode="updates",
     ):
         for node, update in event.items():
-            if not update:
-                continue  
-            print(f"\n[{NODE_LABEL.get(node, node)}]")
             if not isinstance(update, dict):
                 continue
-            if "todos" in update:
+            if update.get("todos"):
+                print(f"\n[{NODE.get(node, node)}]")
                 print(render_todos(update["todos"]))
-            if update.get("messages"):
-                _show(update["messages"][-1])
+            elif update.get("messages"):
+                content = str(update["messages"][-1].content).strip()
+                if content:
+                    print(f"\n[{NODE.get(node, node)}] {content}")
 
 
 if __name__ == "__main__":
